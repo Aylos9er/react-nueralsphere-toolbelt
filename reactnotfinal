@@ -1,0 +1,350 @@
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, doc, getDoc, setDoc } from 'firebase/firestore';
+
+// Component for a logic gate node
+const LogicGate = ({ id, type, x, y, value, onToggle, onDragStart }) => {
+    // Styles the node based on its state and type
+    const nodeStyle = {
+        transform: `translate(${x}px, ${y}px)`,
+        backgroundColor: value ? '#00ff00' : '#888800',
+        borderColor: value ? '#00ff00' : '#888800',
+        cursor: type === 'input' ? 'pointer' : 'grab',
+    };
+
+    return (
+        <div
+            className="absolute w-24 h-16 rounded-lg border-2 shadow-[0_0_8px_#00ff00] flex items-center justify-center font-bold text-center text-[#0d1a0d] transition-all duration-200 active:scale-95"
+            style={nodeStyle}
+            onClick={() => type === 'input' && onToggle(id)}
+            onMouseDown={(e) => onDragStart(e, id)}
+            onTouchStart={(e) => onDragStart(e.touches[0], id)}
+        >
+            {type.toUpperCase()}
+        </div>
+    );
+};
+
+// Component to visualize connections with an SVG
+const Connection = ({ from, to }) => {
+    const pathData = `M${from.x} ${from.y} C ${from.x + 50} ${from.y}, ${to.x - 50} ${to.y}, ${to.x} ${to.y}`;
+    return (
+        <svg className="absolute inset-0 w-full h-full pointer-events-none">
+            <path d={pathData} stroke="#00ff00" strokeWidth="2" fill="none" />
+        </svg>
+    );
+};
+
+// Main application component
+function App() {
+    // --- Firebase State Management ---
+    const [db, setDb] = useState(null);
+    const [auth, setAuth] = useState(null);
+    const [userId, setUserId] = useState(null);
+    const [isAuthReady, setIsAuthReady] = useState(false);
+
+    // --- UI State Management ---
+    const [message, setMessage] = useState('');
+    const [mode, setMode] = useState('circuit'); // 'circuit' or 'ca'
+    const containerRef = useRef(null);
+
+    // --- Logic Simulator State ---
+    const [nodes, setNodes] = useState([]);
+    const [connections, setConnections] = useState([]);
+    const [draggingNodeId, setDraggingNodeId] = useState(null);
+
+    // --- Cellular Automata State ---
+    const GRID_SIZE = 40;
+    const [grid, setGrid] = useState([]);
+    const [running, setRunning] = useState(false);
+    const gridRef = useRef(null);
+
+    // --- Firebase Initialization and Auth ---
+    useEffect(() => {
+        let unsubscribe = () => {};
+        try {
+            const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+            const firebaseConfig = JSON.parse(__firebase_config);
+            const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+            const app = initializeApp(firebaseConfig);
+            const firestoreDb = getFirestore(app);
+            const firebaseAuth = getAuth(app);
+
+            setDb(firestoreDb);
+            setAuth(firebaseAuth);
+
+            // onAuthStateChanged listens for the sign-in to complete
+            unsubscribe = onAuthStateChanged(firebaseAuth, async (user) => {
+                if (user) {
+                    setUserId(user.uid);
+                } else {
+                    try {
+                        if (initialAuthToken) {
+                            await signInWithCustomToken(firebaseAuth, initialAuthToken);
+                        } else {
+                            await signInAnonymously(firebaseAuth);
+                        }
+                    } catch (error) {
+                        console.error('Firebase auth failed:', error);
+                    }
+                }
+                setIsAuthReady(true);
+            });
+        } catch (error) {
+            console.error('Firebase initialization failed:', error);
+        }
+        return () => {
+            unsubscribe();
+        };
+    }, []);
+
+    // --- UI Helpers ---
+    const showMessage = (text) => {
+        setMessage(text);
+        setTimeout(() => setMessage(''), 3000);
+    };
+
+    // --- Logic Simulator Functions ---
+    const handleDragStart = (e, id) => {
+        setDraggingNodeId(id);
+    };
+
+    const handleDragMove = useCallback((e) => {
+        if (!draggingNodeId) return;
+        const rect = containerRef.current.getBoundingClientRect();
+        const clientX = e.clientX || e.touches[0].clientX;
+        const clientY = e.clientY || e.touches[0].clientY;
+        const newNodes = nodes.map(node =>
+            node.id === draggingNodeId ? { ...node, x: clientX - rect.left - 48, y: clientY - rect.top - 32 } : node
+        );
+        setNodes(newNodes);
+    }, [draggingNodeId, nodes]);
+
+    const handleDragEnd = useCallback(() => {
+        setDraggingNodeId(null);
+    }, []);
+    
+    // --- Cellular Automata Functions (The "Sudomtakemon" Engine) ---
+    const initializeGrid = () => {
+        const newGrid = Array.from({ length: GRID_SIZE }, () =>
+            Array.from({ length: GRID_SIZE }, () => Math.random() > 0.7) // 30% chance of 'true'
+        );
+        setGrid(newGrid);
+    };
+
+    const stepCA = () => {
+        setGrid(prevGrid => {
+            const newGrid = prevGrid.map(row => [...row]); // Deep copy the grid
+            for (let x = 0; x < GRID_SIZE; x++) {
+                for (let y = 0; y < GRID_SIZE; y++) {
+                    const cell = prevGrid[x][y];
+                    let liveNeighbors = 0;
+                    // Check all 8 neighbors using modulo math for wrap-around
+                    for (let i = -1; i <= 1; i++) {
+                        for (let j = -1; j <= 1; j++) {
+                            if (i === 0 && j === 0) continue;
+                            const neighborX = (x + i + GRID_SIZE) % GRID_SIZE;
+                            const neighborY = (y + j + GRID_SIZE) % GRID_SIZE;
+                            if (prevGrid[neighborX][neighborY]) {
+                                liveNeighbors++;
+                            }
+                        }
+                    }
+
+                    // For now, using standard Game of Life rules
+                    let newState = false;
+                    if (cell && (liveNeighbors === 2 || liveNeighbors === 3)) {
+                        newState = true; // Stays alive
+                    } else if (!cell && liveNeighbors === 3) {
+                        newState = true; // Becomes alive
+                    }
+                    newGrid[x][y] = newState;
+                }
+            }
+            return newGrid;
+        });
+    };
+
+    // Canvas drawing for CA grid
+    useEffect(() => {
+        if (!gridRef.current || mode !== 'ca') return;
+        const canvas = gridRef.current;
+        const ctx = canvas.getContext('2d');
+        const cellSize = canvas.width / GRID_SIZE;
+
+        ctx.fillStyle = '#0d1a0d';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.strokeStyle = '#223d22';
+
+        grid.forEach((row, x) => {
+            row.forEach((cell, y) => {
+                if (cell) {
+                    ctx.fillStyle = '#00ff00';
+                    ctx.fillRect(x * cellSize, y * cellSize, cellSize, cellSize);
+                }
+            });
+        });
+    }, [grid, mode]);
+
+    // CA simulation loop
+    useEffect(() => {
+        let intervalId;
+        if (running) {
+            intervalId = setInterval(stepCA, 100);
+        }
+        return () => clearInterval(intervalId);
+    }, [running]);
+
+    // --- Origami/4D Folding Placeholder ---
+    const foldOrigami = async () => {
+        if (!isAuthReady) {
+            showMessage("System not ready. Please wait.");
+            return;
+        }
+        // This is where we would call a serverless function to perform the 3D computation
+        showMessage('Initiating 2D to 3D folding sequence...');
+        // A real implementation would now call a cloud function
+        showMessage('Origami folding complete. A 3D model would be rendered here!');
+    };
+
+    // --- Save/Load to Cloud ---
+    const saveToCloud = async () => {
+        if (!db || !userId) {
+            showMessage('Authentication not ready. Please wait.');
+            return;
+        }
+        try {
+            const circuitDocRef = doc(db, `artifacts/${__app_id}/users/${userId}/logicCircuits/myCircuit`);
+            const dataToSave = mode === 'circuit' ? { nodes, connections } : { grid, mode: 'ca' };
+            await setDoc(circuitDocRef, dataToSave);
+            showMessage(`${mode === 'circuit' ? 'Circuit' : 'CA state'} saved to the cloud!`);
+        } catch (e) {
+            console.error('Error saving document:', e);
+            showMessage('Error saving to cloud.');
+        }
+    };
+
+    const loadFromCloud = async () => {
+        if (!db || !userId) {
+            showMessage('Authentication not ready. Please wait.');
+            return;
+        }
+        try {
+            const circuitDocRef = doc(db, `artifacts/${__app_id}/users/${userId}/logicCircuits/myCircuit`);
+            const docSnap = await getDoc(circuitDocRef);
+            if (docSnap.exists()) {
+                const loadedData = docSnap.data();
+                if (loadedData.mode === 'ca') {
+                    setMode('ca');
+                    setGrid(loadedData.grid);
+                } else {
+                    setMode('circuit');
+                    setNodes(loadedData.nodes);
+                    setConnections(loadedData.connections);
+                }
+                showMessage('Data loaded from the cloud!');
+            } else {
+                showMessage('No saved data found.');
+            }
+        } catch (e) {
+            console.error('Error loading document:', e);
+            showMessage('Error loading from cloud.');
+        }
+    };
+
+    return (
+        <div className="bg-[#0d1a0d] text-[#00ff00] font-['Press_Start_2P'] min-h-screen flex flex-col items-center justify-start p-6">
+            <h1 className="text-2xl mb-4 text-center text-yellow-500">Retro Logic Weaver</h1>
+            <p className="text-sm text-center mb-4">
+                <span className="text-[#888800]">Authenticated as:</span> {userId || 'Authenticating...'}
+            </p>
+            <div
+                className="relative w-full max-w-4xl h-[60vh] border-2 border-[#00ff00] shadow-[0_0_10px_#00ff00] rounded-lg overflow-hidden"
+                ref={containerRef}
+                onMouseMove={mode === 'circuit' ? handleDragMove : null}
+                onMouseUp={mode === 'circuit' ? handleDragEnd : null}
+                onTouchMove={mode === 'circuit' ? handleDragMove : null}
+                onTouchEnd={mode === 'circuit' ? handleDragEnd : null}
+            >
+                {/* Message Box */}
+                {message && (
+                    <div className="absolute top-4 left-1/2 transform -translate-x-1/2 bg-opacity-80 bg-[#0d1a0d] border border-[#00ff00] px-4 py-2 rounded-lg text-sm text-center z-10">
+                        {message}
+                    </div>
+                )}
+                
+                {/* Main View: Switches between Circuit and CA */}
+                {mode === 'circuit' ? (
+                    <>
+                        {connections.map((conn, index) => {
+                            const fromNode = nodes.find(n => n.id === conn.from);
+                            const toNode = nodes.find(n => n.id === conn.to);
+                            if (!fromNode || !toNode) return null;
+                            const fromPos = { x: fromNode.x + 96, y: fromNode.y + 32 };
+                            const toPos = { x: toNode.x, y: toNode.y + 32 };
+                            return <Connection key={index} from={fromPos} to={toPos} />;
+                        })}
+                        {nodes.map(node => (
+                            <LogicGate
+                                key={node.id}
+                                id={node.id}
+                                type={node.type}
+                                x={node.x}
+                                y={node.y}
+                                value={node.value}
+                                onToggle={() => setNodes(nodes.map(n => n.id === node.id ? { ...n, value: !n.value } : n))}
+                                onDragStart={handleDragStart}
+                            />
+                        ))}
+                    </>
+                ) : (
+                    <>
+                        {/* Cellular Automata UI */}
+                        <div className="flex flex-col items-center justify-center w-full h-full">
+                            <canvas ref={gridRef} width={400} height={400} className="w-full h-full border border-yellow-500"></canvas>
+                        </div>
+                    </>
+                )}
+            </div>
+
+            <div className="flex flex-wrap gap-4 mt-6 justify-center">
+                <button
+                    onClick={() => { setMode(mode === 'circuit' ? 'ca' : 'circuit'); showMessage(`Switched to ${mode === 'circuit' ? 'CA' : 'Circuit'} mode`); }}
+                    className="px-6 py-2 rounded-full bg-[#00ff00] text-[#0d1a0d] font-bold shadow-[0_0_8px_#00ff00] transition-all duration-200 hover:scale-105 text-sm"
+                >
+                    SWITCH MODE
+                </button>
+                {mode === 'ca' && (
+                    <button
+                        onClick={() => { setRunning(!running); if (!running) initializeGrid(); }}
+                        className="px-6 py-2 rounded-full bg-yellow-500 text-black font-bold shadow-[0_0_8px_yellow-500] transition-all duration-200 hover:scale-105 text-sm"
+                    >
+                        {running ? 'PAUSE' : 'START'} CA
+                    </button>
+                )}
+                <button
+                    onClick={saveToCloud}
+                    className="px-6 py-2 rounded-full bg-blue-500 text-white font-bold shadow-[0_0_8px_blue-500] transition-all duration-200 hover:scale-105 text-sm"
+                >
+                    SAVE TO CLOUD
+                </button>
+                <button
+                    onClick={loadFromCloud}
+                    className="px-6 py-2 rounded-full bg-green-500 text-white font-bold shadow-[0_0_8px_green-500] transition-all duration-200 hover:scale-105 text-sm"
+                >
+                    LOAD FROM CLOUD
+                </button>
+                <button
+                    onClick={foldOrigami}
+                    className="px-6 py-2 rounded-full bg-purple-500 text-white font-bold shadow-[0_0_8px_purple-500] transition-all duration-200 hover:scale-105 text-sm"
+                >
+                    FOLD ORIGAMI (2D-to-3D)
+                </button>
+            </div>
+        </div>
+    );
+}
+
+export default App;
